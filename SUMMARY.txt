@@ -1,0 +1,121 @@
+BinanceBot – Riassunto del Progetto
+=====================================
+
+DESCRIZIONE GENERALE
+---------------------
+Sistema di trading algoritmico a bassa latenza scritto in Rust.
+Genera segnali di trading a Tokyo (vicino ai server Binance) e li
+esegue a Londra (vicino all'infrastruttura CFD di Pepperstone).
+Utilizza due canali di trasmissione in parallelo: gRPC (affidabile)
+e UDP (bassa latenza).
+
+ARCHITETTURA
+-------------
+Tokyo (AWS EC2 ap-northeast-1)
+  └── crate: binance-bot
+        • Si connette a Binance via WebSocket (order book + trades)
+        • Calcola OBI (Order Book Imbalance) e Momentum
+        • Firma ogni segnale con ED25519
+        • Pubblica i segnali al relay via gRPC
+
+  └── crate: signal-relay
+        • Riceve i segnali da binance-bot
+        • Deduplicazione (finestra di cooldown per simbolo)
+        • Coda con priorità (STRONG > MODERATE > WEAK, poi FIFO)
+        • Trasmette i segnali ai client via:
+            - gRPC server-streaming (TLS 1.3, affidabile)
+            - UDP blast (SIG1 + protobuf, bassa latenza, best-effort)
+
+Londra (AWS EC2 eu-west-2 o VPS Pepperstone)
+  └── crate: pepperstone-bot
+        • Riceve i segnali via gRPC e/o UDP
+        • Entrambi i trasporti confluiscono nella stessa pipeline
+        • Validazione (freschezza, OBI, firma ED25519)
+        • Monitor di correlazione (Pearson rolling 50 barre)
+        • Risk Manager (sizing, drawdown, posizioni aperte)
+        • Stub esecuzione ordini (cTrader / MT5 da integrare)
+
+CRATE E FILE PRINCIPALI
+------------------------
+crates/binance-bot/src/
+  main.rs           – punto di ingresso, loop principale
+  config.rs         – configurazione via variabili d'ambiente
+  websocket.rs      – connessione WebSocket Binance
+  signal_engine.rs  – calcolo OBI, Momentum, emissione segnali
+  signing.rs        – firma ED25519 dei segnali
+  grpc_client.rs    – client gRPC verso il relay
+
+crates/signal-relay/src/
+  main.rs           – server gRPC + avvio UDP sender
+  config.rs         – configurazione (incluso UDP_TARGETS)
+  dedup.rs          – cache deduplicazione
+  priority.rs       – coda a priorità
+  queue.rs          – coda combinata
+  udp_sender.rs     – encode/decode pacchetti UDP, invio ai target
+
+crates/pepperstone-bot/src/
+  main.rs           – receiver gRPC + UDP, pipeline unificata
+  config.rs         – configurazione (incluso UDP_LISTEN_ADDR)
+  signal_validator.rs      – validazione segnali in ingresso
+  correlation_monitor.rs   – monitor correlazione tra simboli
+  risk_manager.rs          – gestione del rischio
+  udp_receiver.rs          – ricezione e decode pacchetti UDP
+
+proto/signals.proto – schema protobuf condiviso (TradingSignal, SignalRelay)
+
+TRASPORTO UDP (nuovo)
+----------------------
+Formato datagramma: [4 byte magic "SIG1"][protobuf TradingSignal]
+Payload tipico: ~130-160 byte
+
+Il relay invia ogni segnale accettato DUE VOLTE:
+  1. Via gRPC (TCP/TLS 1.3) – garantito, cifrato
+  2. Via UDP a tutti i target configurati – nessun handshake, più veloce
+
+Il bot di Londra ha due task concorrenti che leggono da entrambi i
+trasporti e inseriscono i segnali nello stesso canale mpsc interno.
+Il datagramma UDP arriva tipicamente per primo; la copia gRPC viene
+poi scartata dal risk manager come tentativo di posizione duplicata.
+
+Sicurezza UDP: UDP_ALLOWED_SENDER_IP filtra i datagrammi per IP
+sorgente. Per mutua autenticazione si può aggiungere DTLS.
+
+FORMULA DEI SEGNALI
+--------------------
+OBI  = (bid_volume - ask_volume) / (bid_volume + ask_volume)  ∈ [-1, 1]
+Momentum = clamp((price_now - price_50) / price_50 × 200, -1, 1)
+
+Un segnale viene emesso solo se OBI e Momentum concordano in direzione
+e superano entrambi le rispettive soglie (OBI_THRESHOLD, MOMENTUM_THRESHOLD).
+
+Forza del segnale:
+  score >= 0.75 → STRONG
+  score >= 0.45 → MODERATE
+  score <  0.45 → WEAK
+
+CONFIGURAZIONE RAPIDA
+----------------------
+# Tokyo – relay
+UDP_TARGETS=10.0.1.5:5005 ./signal-relay
+
+# Londra – bot
+UDP_LISTEN_ADDR=0.0.0.0:5005
+UDP_ALLOWED_SENDER_IP=<ip-tokyo>
+./pepperstone-bot
+
+UDP è opt-in: se le variabili non sono impostate, solo gRPC è attivo.
+
+BUILD E TEST
+------------
+# Build
+cargo build --release
+
+# Test (47 test unitari)
+cargo test
+
+COSTI INFRASTRUTTURA STIMATI
+------------------------------
+AWS EC2 m8a.xlarge Tokyo  ~$137/mese
+AWS EC2 t3.medium Londra  ~$36/mese
+Trasferimento dati          ~$0.01/mese a volumi tipici
+gRPC (tonic): open-source, licenza MIT/Apache 2.0, costo zero
