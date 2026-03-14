@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package signals;
+
+// ── gRPC Service ─────────────────────────────────────────────────────────────
+// Runs as a server on the Signal Relay (Tokyo).
+// The Pepperstone Bot (London) connects as a client.
+service SignalRelay {
+    // Send a single trading signal from the Binance bot to the relay.
+    rpc PublishSignal(TradingSignal) returns (SignalAck);
+
+    // Stream filtered signals from the relay to the Pepperstone bot.
+    rpc StreamSignals(SignalFilter) returns (stream TradingSignal);
+}
+
+// ── Enumerations ─────────────────────────────────────────────────────────────
+enum SignalDirection {
+    DIRECTION_UNKNOWN = 0;
+    LONG              = 1;
+    SHORT             = 2;
+}
+
+enum SignalStrength {
+    STRENGTH_UNKNOWN = 0;
+    WEAK             = 1;
+    MODERATE         = 2;
+    STRONG           = 3;
+}
+
+enum SignalSource {
+    SOURCE_UNKNOWN = 0;
+    OBI            = 1; // Order-Book Imbalance
+    MOMENTUM       = 2; // Price/volume momentum
+    COMBINED       = 3; // OBI + Momentum fusion
+}
+
+// ── Messages ──────────────────────────────────────────────────────────────────
+message TradingSignal {
+    string          id              = 1;  // UUID v4
+    string          symbol          = 2;  // e.g. "BTCUSDT"
+    SignalDirection direction       = 3;
+    SignalStrength  strength        = 4;
+    SignalSource    source          = 5;
+    double          price           = 6;  // Mid-price at signal time
+    double          obi_score       = 7;  // Order-Book Imbalance [-1, 1]
+    double          momentum_score  = 8;  // Momentum score      [-1, 1]
+    int64           timestamp_ns    = 9;  // Unix nanoseconds (Tokyo wall clock)
+    int32           priority        = 10; // 0-100; higher = more urgent
+    bytes           signature       = 11; // ED25519 signature over fields 1-10
+    string          exchange        = 12; // "BINANCE"
+}
+
+message SignalAck {
+    string signal_id = 1;
+    bool   accepted  = 2;
+    string reason    = 3; // Human-readable rejection reason (if any)
+}
+
+message SignalFilter {
+    repeated string symbols      = 1; // Empty list → accept all symbols
+    int32           min_priority = 2; // Reject signals below this priority
+    SignalStrength  min_strength = 3; // Reject signals below this strength
+}
