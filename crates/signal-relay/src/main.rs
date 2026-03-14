@@ -3,7 +3,9 @@
 //! 1. Starts the gRPC server (listens for signals from the Binance bot via
 //!    `PublishSignal`).
 //! 2. Streams accepted signals to the Pepperstone bot via `StreamSignals`.
-//! 3. Runs periodic stale-entry eviction.
+//! 3. **NEW** Blasts every accepted signal over UDP to all configured London
+//!    endpoints (low-latency fire-and-forget alongside the gRPC stream).
+//! 4. Runs periodic stale-entry eviction.
 
 use std::sync::Arc;
 use std::pin::Pin;
@@ -21,15 +23,18 @@ use signal_relay::{
         SignalAck, SignalFilter, TradingSignal,
     },
     queue::SignalQueue,
+    udp_sender::UdpSender,
 };
 
 // ── gRPC service implementation ───────────────────────────────────────────────
 
 struct RelayService {
-    queue:     Arc<SignalQueue>,
+    queue:      Arc<SignalQueue>,
     /// Broadcast channel – every accepted signal is sent here so that all
-    /// connected Pepperstone bots receive it immediately.
-    broadcast: broadcast::Sender<TradingSignal>,
+    /// connected Pepperstone bots receive it immediately via gRPC streaming.
+    broadcast:  broadcast::Sender<TradingSignal>,
+    /// Optional UDP sender – blasts signals to London endpoints in parallel.
+    udp_sender: Option<Arc<UdpSender>>,
 }
 
 #[tonic::async_trait]
@@ -45,8 +50,17 @@ impl SignalRelay for RelayService {
         let accepted = self.queue.push(signal.clone());
 
         if accepted {
-            // Broadcast to all streaming clients.
-            let _ = self.broadcast.send(signal);
+            // ── gRPC broadcast (reliable) ────────────────────────────────
+            let _ = self.broadcast.send(signal.clone());
+
+            // ── UDP blast (low-latency, fire-and-forget) ─────────────────
+            if let Some(ref sender) = self.udp_sender {
+                let sender = Arc::clone(sender);
+                tokio::spawn(async move {
+                    sender.send_signal(&signal).await;
+                });
+            }
+
             info!(signal_id = %signal_id, "signal accepted");
         } else {
             warn!(signal_id = %signal_id, "signal rejected (duplicate)");
@@ -74,8 +88,8 @@ impl SignalRelay for RelayService {
     ) -> Result<Response<Self::StreamSignalsStream>, Status> {
         let filter = request.into_inner();
         info!(
-            symbols    = ?filter.symbols,
-            min_prio   = filter.min_priority,
+            symbols      = ?filter.symbols,
+            min_prio     = filter.min_priority,
             min_strength = filter.min_strength,
             "Pepperstone bot connected to StreamSignals"
         );
@@ -85,7 +99,6 @@ impl SignalRelay for RelayService {
             .filter_map(move |result| {
                 match result {
                     Ok(signal) => {
-                        // Apply client-supplied filter.
                         if !filter.symbols.is_empty()
                             && !filter.symbols.contains(&signal.symbol)
                         {
@@ -119,18 +132,29 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = RelayConfig::from_env()?;
-    info!(listen = %cfg.listen_addr, "Signal Relay starting");
+    info!(listen = %cfg.listen_addr, udp_targets = %cfg.udp_targets, "Signal Relay starting");
+
+    // ── Build the optional UDP sender ─────────────────────────────────────────
+    let udp_sender: Option<Arc<UdpSender>> = if cfg.udp_targets.is_empty() {
+        info!("UDP output disabled (UDP_TARGETS not set)");
+        None
+    } else {
+        let sender = UdpSender::new(&cfg.udp_targets).await?;
+        info!(targets = %cfg.udp_targets, "UDP sender ready");
+        Some(Arc::new(sender))
+    };
 
     let queue     = Arc::new(SignalQueue::new(cfg.dedup_ttl_ms));
     let (tx, _rx) = broadcast::channel::<TradingSignal>(1024);
 
     let service = RelayService {
-        queue:     Arc::clone(&queue),
-        broadcast: tx,
+        queue:      Arc::clone(&queue),
+        broadcast:  tx,
+        udp_sender,
     };
 
     // Background eviction task.
-    let queue_evict   = Arc::clone(&queue);
+    let queue_evict    = Arc::clone(&queue);
     let evict_interval = cfg.evict_interval_secs;
     tokio::spawn(async move {
         let mut interval =

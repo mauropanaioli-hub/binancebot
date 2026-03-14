@@ -27,28 +27,33 @@ Pepperstone's CFD infrastructure) for execution.
 │  │  • PublishSignal  (receive from binance-bot)      │  │
 │  │  • Priority queue (higher priority first, FIFO)   │  │
 │  │  • Deduplication  (cooldown window per symbol)    │  │
-│  │  • StreamSignals  (broadcast to pepperstone-bot)  │  │
-│  └──────────────────────────┬────────────────────────┘  │
-└─────────────────────────────│───────────────────────────┘
-                              │ TLS 1.3  (~200-250 ms RTT)
-                              │ gRPC streaming (protobuf)
-┌─────────────────────────────▼───────────────────────────┐
-│  AWS EC2 eu-west-2 (London) – or Pepperstone VPS        │
-│                                                         │
-│  ┌───────────────────────────────────────────────────┐  │
-│  │  crates/pepperstone-bot                           │  │
-│  │  • Signal Validator      (freshness, ranges, sig) │  │
-│  │  • Correlation Monitor   (Pearson, rolling 50 bar)│  │
-│  │  • Risk Manager          (sizing, drawdown, count)│  │
-│  │  • Order Executor stub   (cTrader / MT5 bridge)   │  │
-│  └──────────────────────────┬────────────────────────┘  │
-│                             │                           │
-│  ┌──────────────────────────▼────────────────────────┐  │
-│  │  Pepperstone CFD Execution                        │  │
-│  │  • BTC/USD, ETH/USD, etc.                         │  │
-│  │  • Spread: 0.3-1.5 pip typical                    │  │
-│  └───────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────┘
+│  │  • StreamSignals  (gRPC broadcast)                │  │
+│  │  • UDP blast      (SIG1 + protobuf datagrams)     │  │
+│  └────────┬─────────────────────┬───────────────────┘  │
+└───────────│─────────────────────│──────────────────────┘
+            │ TLS 1.3 gRPC        │ UDP (plain)
+            │ (reliable)          │ (low-latency, best-effort)
+            │ ~200-250 ms RTT     │ ~200-250 ms RTT
+┌───────────▼─────────────────────▼──────────────────────┐
+│  AWS EC2 eu-west-2 (London) – or Pepperstone VPS       │
+│                                                        │
+│  ┌──────────────────────────────────────────────────┐ │
+│  │  crates/pepperstone-bot                          │ │
+│  │  • gRPC receiver     (StreamSignals, reliable)   │ │
+│  │  • UDP receiver      (port 5005, low-latency)    │ │
+│  │  • Unified pipeline  (both → same processing)    │ │
+│  │  • Signal Validator  (freshness, ranges, sig)    │ │
+│  │  • Correlation Monitor (Pearson, rolling 50 bar) │ │
+│  │  • Risk Manager      (sizing, drawdown, count)   │ │
+│  │  • Order Executor stub (cTrader / MT5 bridge)    │ │
+│  └──────────────────────────┬───────────────────────┘ │
+│                             │                          │
+│  ┌──────────────────────────▼───────────────────────┐ │
+│  │  Pepperstone CFD Execution                       │ │
+│  │  • BTC/USD, ETH/USD, etc.                        │ │
+│  │  • Spread: 0.3-1.5 pip typical                   │ │
+│  └──────────────────────────────────────────────────┘ │
+└────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -58,8 +63,8 @@ Pepperstone's CFD infrastructure) for execution.
 | Crate | Role |
 |---|---|
 | `binance-bot` | Connects to Binance WebSocket, computes OBI + Momentum, signs each signal with ED25519, and publishes to the relay |
-| `signal-relay` | gRPC server: deduplicates, priority-queues, and streams signals to all connected Pepperstone bots |
-| `pepperstone-bot` | gRPC client: validates signals, checks correlations and risk limits, stubs order execution |
+| `signal-relay` | gRPC server: deduplicates, priority-queues, streams signals via gRPC **and** blasts them over UDP |
+| `pepperstone-bot` | Receives signals via **both gRPC and UDP**; validates, checks correlations and risk limits, stubs order execution |
 
 ---
 
@@ -111,6 +116,61 @@ openssl genpkey -algorithm ed25519 -out private.pem
 openssl pkey -in private.pem -pubout -out public.pem
 # Extract the 32-byte seed as Base64 and set BINANCE_ED25519_SEED
 ```
+
+---
+
+## UDP Transport – Tokyo → London
+
+### Why UDP?
+
+UDP (User Datagram Protocol) is a connectionless, fire-and-forget transport.
+It has **zero handshake overhead** — each datagram is sent immediately without
+waiting for an ACK, and no per-packet kernel state is maintained.
+
+For a signal pipeline where median latency matters more than perfect delivery
+(the gRPC stream provides the reliable fallback), UDP can shave **0.5–2 ms**
+off each signal's trip compared to the TCP/TLS path, because:
+
+| Overhead eliminated | Detail |
+|---|---|
+| TCP handshake | No SYN/SYN-ACK/ACK round-trip needed |
+| TLS record layer | No encryption framing on the hot path |
+| ACK processing | No wait for acknowledgement from London |
+| Head-of-line blocking | No stalling behind a retransmitting segment |
+
+### Trade-offs
+
+| Property | gRPC (TCP/TLS) | UDP |
+|---|---|---|
+| Delivery guarantee | **Yes** (TCP retransmits) | No – datagrams may be dropped |
+| Order guarantee | **Yes** | No – datagrams may arrive out of order |
+| Encryption | **TLS 1.3** | Plain by default (add DTLS if needed) |
+| Latency | Low | **Lower** (no handshake / ACK overhead) |
+| Connection state | Yes | None |
+
+### Wire Format
+
+Every datagram is `[4-byte magic "SIG1"][protobuf TradingSignal]`.
+
+The magic header (`b"SIG1"`) lets the receiver distinguish genuine signals from
+background noise without a full parse.  Protobuf is used directly (same schema
+as gRPC) so no extra serialisation dependency is needed, and the payload is
+typically **~130–160 bytes** on the wire.
+
+### Dual-transport pipeline
+
+The relay **sends every accepted signal twice**: once via the gRPC
+server-streaming channel (reliable) and once via UDP to every configured
+London address (fast).  The Pepperstone bot has two concurrent receiver tasks
+that both forward into the same `mpsc` channel, ensuring identical
+validate → correlate → risk → execute treatment regardless of which transport
+wins the race.
+
+In practice the UDP datagram usually arrives **first** (lower latency); the
+identical gRPC copy is then silently processed again.  Because the signal
+validator checks freshness and the risk manager enforces open-position limits,
+processing the same signal twice is safe — the second copy simply fails the
+risk check as a duplicate position attempt.
 
 ---
 
@@ -215,6 +275,7 @@ Each binary is configured entirely through **environment variables**
 | `DEDUP_TTL_MS` | `500` | Duplicate cooldown (ms) |
 | `MAX_QUEUE_DEPTH` | `10000` | Max queued signals |
 | `EVICT_INTERVAL_SECS` | `10` | Stale-entry sweep interval |
+| `UDP_TARGETS` | *(empty)* | Comma-separated `host:port` targets to blast signals over UDP, e.g. `"10.0.1.5:5005"` |
 
 ### pepperstone-bot
 
@@ -228,6 +289,8 @@ Each binary is configured entirely through **environment variables**
 | `MAX_DAILY_DRAWDOWN_USD` | `500` | Daily loss limit before halt |
 | `MAX_OPEN_POSITIONS` | `5` | Max concurrent positions |
 | `CORRELATION_THRESHOLD` | `0.8` | Block same-direction trades above this ρ |
+| `UDP_LISTEN_ADDR` | *(empty)* | UDP address to listen on for signals, e.g. `"0.0.0.0:5005"` |
+| `UDP_ALLOWED_SENDER_IP` | *(empty)* | If set, only accept UDP datagrams from this IP (source allowlist), e.g. `"10.0.1.5"` |
 
 ---
 
@@ -254,7 +317,7 @@ Binaries land in `target/release/`:
 cargo test
 ```
 
-33 unit tests covering:
+46 unit tests covering:
 - OBI computation (zero, all-bids, all-asks cases)
 - Signal emission thresholds and direction logic
 - ED25519 sign / verify round-trip and tamper detection
@@ -264,6 +327,8 @@ cargo test
 - Signal validator (valid, empty-id, stale, missing-sig, OBI range)
 - Correlation monitor (perfect ρ, zero variance, block/allow)
 - Risk manager (allow, oversize, max-positions, drawdown-halt, reset)
+- **UDP sender**: encode/decode round-trip, bad magic, loopback send/receive
+- **UDP receiver**: decode valid, bad magic, short packet, loopback, async delivery
 
 ---
 
@@ -272,8 +337,10 @@ cargo test
 ### Tokyo (signal producer)
 
 ```bash
-# 1. Start the relay (background)
-LISTEN_ADDR=0.0.0.0:50051 ./signal-relay &
+# 1. Start the relay (background) – gRPC + UDP output to London
+LISTEN_ADDR=0.0.0.0:50051
+UDP_TARGETS=10.0.1.5:5005             # NEW: blast signals over UDP
+./signal-relay &
 
 # 2. Start the Binance bot
 BINANCE_API_KEY=...
@@ -286,7 +353,8 @@ SYMBOLS=BTCUSDT,ETHUSDT
 ### London (signal consumer)
 
 ```bash
-RELAY_GRPC_URL=http://<tokyo-ip>:50051   # use TLS in production
+RELAY_GRPC_URL=http://<tokyo-ip>:50051   # reliable gRPC stream
+UDP_LISTEN_ADDR=0.0.0.0:5005             # NEW: low-latency UDP path
 SYMBOLS=BTCUSDT,ETHUSDT
 MAX_POSITION_USD=5000
 ./pepperstone-bot

@@ -20,6 +20,12 @@ pub struct RelayConfig {
     /// How often (seconds) to run the stale-entry eviction sweep.
     #[serde(default = "default_evict_interval_secs")]
     pub evict_interval_secs: u64,
+
+    /// Comma-separated list of UDP target addresses (London endpoints) to blast
+    /// every accepted signal to, e.g. `"10.0.1.5:5005,10.0.1.6:5005"`.
+    /// Leave empty to disable UDP output.
+    #[serde(default)]
+    pub udp_targets: String,
 }
 
 fn default_listen_addr()         -> String { "0.0.0.0:50051".into() }

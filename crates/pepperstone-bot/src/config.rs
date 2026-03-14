@@ -37,6 +37,18 @@ pub struct PepperstoneConfig {
     /// Range [0.0, 1.0].
     #[serde(default = "default_correlation_threshold")]
     pub correlation_threshold: f64,
+
+    /// UDP address to listen on for signals from the Signal Relay,
+    /// e.g. `"0.0.0.0:5005"`.  Leave empty to disable UDP input.
+    #[serde(default)]
+    pub udp_listen_addr: String,
+
+    /// Optional source IP to allow for UDP datagrams.  If set, datagrams
+    /// arriving from any other IP are silently dropped, providing a basic
+    /// source-IP allowlist.  E.g. `"10.0.1.5"`.  Leave empty to accept
+    /// datagrams from any source.
+    #[serde(default)]
+    pub udp_allowed_sender_ip: String,
 }
 
 fn default_relay_url()               -> String { "http://127.0.0.1:50051".into() }
