@@ -1,0 +1,36 @@
+[package]
+name    = "binance-bot"
+version = "0.1.0"
+edition = "2021"
+description = "Binance WebSocket bot – Signal Engine (OBI/Momentum) + ED25519 signing + UDP publisher"
+
+[[bin]]
+name = "binance-bot"
+path = "src/main.rs"
+
+[lib]
+name = "binance_bot"
+path = "src/lib.rs"
+
+[dependencies]
+tokio              = { workspace = true }
+prost              = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow             = { workspace = true }
+thiserror          = { workspace = true }
+uuid               = { workspace = true }
+chrono             = { workspace = true }
+tokio-tungstenite  = { workspace = true }
+futures-util       = { workspace = true }
+ed25519-dalek      = { workspace = true }
+rand               = { workspace = true }
+config             = { workspace = true }
+dotenvy            = { workspace = true }
+hex                = "0.4"
+base64             = "0.22"
+
+[build-dependencies]
+tonic-build = "0.12"

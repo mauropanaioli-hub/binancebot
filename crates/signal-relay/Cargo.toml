@@ -1,0 +1,32 @@
+[package]
+name    = "signal-relay"
+version = "0.1.0"
+edition = "2021"
+description = "Signal Relay / Queue – buffers, deduplicates and prioritises trading signals between the Binance bot (Tokyo) and the Pepperstone bot (London) over UDP"
+
+[[bin]]
+name = "signal-relay"
+path = "src/main.rs"
+
+[lib]
+name = "signal_relay"
+path = "src/lib.rs"
+
+[dependencies]
+tokio              = { workspace = true }
+prost              = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow             = { workspace = true }
+thiserror          = { workspace = true }
+uuid               = { workspace = true }
+chrono             = { workspace = true }
+dashmap            = { workspace = true }
+priority-queue     = { workspace = true }
+config             = { workspace = true }
+dotenvy            = { workspace = true }
+
+[build-dependencies]
+tonic-build = "0.12"
