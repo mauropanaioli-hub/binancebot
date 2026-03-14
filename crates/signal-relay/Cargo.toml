@@ -2,7 +2,7 @@
 name    = "signal-relay"
 version = "0.1.0"
 edition = "2021"
-description = "Signal Relay / Queue – buffers, deduplicates and prioritises trading signals between the Binance bot (Tokyo) and the Pepperstone bot (London)"
+description = "Signal Relay / Queue – buffers, deduplicates and prioritises trading signals between the Binance bot (Tokyo) and the Pepperstone bot (London) over UDP"
 
 [[bin]]
 name = "signal-relay"
@@ -14,7 +14,6 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio              = { workspace = true }
-tonic              = { workspace = true }
 prost              = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
@@ -28,7 +27,6 @@ dashmap            = { workspace = true }
 priority-queue     = { workspace = true }
 config             = { workspace = true }
 dotenvy            = { workspace = true }
-tokio-stream       = { version = "0.1", features = ["sync"] }
 
 [build-dependencies]
 tonic-build = "0.12"

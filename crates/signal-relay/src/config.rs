@@ -5,9 +5,10 @@ use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct RelayConfig {
-    /// Address to listen on for incoming gRPC connections (from the Binance bot).
-    #[serde(default = "default_listen_addr")]
-    pub listen_addr: String,
+    /// UDP address to listen on for incoming signals from the Binance bot,
+    /// e.g. `"0.0.0.0:5006"`.
+    #[serde(default = "default_udp_listen_addr")]
+    pub udp_listen_addr: String,
 
     /// Deduplication cooldown window in milliseconds.
     #[serde(default = "default_dedup_ttl_ms")]
@@ -28,7 +29,7 @@ pub struct RelayConfig {
     pub udp_targets: String,
 }
 
-fn default_listen_addr()         -> String { "0.0.0.0:50051".into() }
+fn default_udp_listen_addr()     -> String { "0.0.0.0:5006".into() }
 fn default_dedup_ttl_ms()        -> i64    { 500 }
 fn default_max_queue_depth()     -> usize  { 10_000 }
 fn default_evict_interval_secs() -> u64    { 10 }

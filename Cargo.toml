@@ -9,7 +9,6 @@ resolver = "2"
 # ── Shared dependency versions ──────────────────────────────────────────────
 [workspace.dependencies]
 tokio          = { version = "1",    features = ["full"] }
-tonic          = { version = "0.12", features = ["tls"] }
 prost          = "0.13"
 serde          = { version = "1",    features = ["derive"] }
 serde_json     = "1"

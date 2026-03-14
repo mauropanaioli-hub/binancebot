@@ -1,8 +1,9 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The Pepperstone bot is a pure gRPC *client* of the Signal Relay.
+    // Compile the shared proto definitions into Rust code (message types only;
+    // no gRPC service stubs are generated since the bot uses UDP transport).
     tonic_build::configure()
         .build_server(false)
-        .build_client(true)
+        .build_client(false)
         .compile_protos(&["../../proto/signals.proto"], &["../../proto"])?;
     Ok(())
 }

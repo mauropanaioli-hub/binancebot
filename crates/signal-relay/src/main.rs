@@ -1,126 +1,23 @@
 //! # Signal Relay – binary entry-point
 //!
-//! 1. Starts the gRPC server (listens for signals from the Binance bot via
-//!    `PublishSignal`).
-//! 2. Streams accepted signals to the Pepperstone bot via `StreamSignals`.
-//! 3. **NEW** Blasts every accepted signal over UDP to all configured London
-//!    endpoints (low-latency fire-and-forget alongside the gRPC stream).
+//! 1. Listens on UDP for signals published by the Binance bot
+//!    (`UDP_LISTEN_ADDR`, default `0.0.0.0:5006`).
+//! 2. Deduplicates and priority-queues every accepted signal.
+//! 3. Blasts every accepted signal over UDP to all configured London
+//!    endpoints (`UDP_TARGETS`).
 //! 4. Runs periodic stale-entry eviction.
 
 use std::sync::Arc;
-use std::pin::Pin;
 
 use anyhow::Result;
-use tokio::sync::broadcast;
-use tokio_stream::{wrappers::BroadcastStream, StreamExt as _};
-use tonic::{transport::Server, Request, Response, Status};
+use tokio::net::UdpSocket;
 use tracing::{info, warn};
 
 use signal_relay::{
     config::RelayConfig,
-    proto::{
-        signal_relay_server::{SignalRelay, SignalRelayServer},
-        SignalAck, SignalFilter, TradingSignal,
-    },
     queue::SignalQueue,
-    udp_sender::UdpSender,
+    udp_sender::{decode_packet, UdpSender},
 };
-
-// ── gRPC service implementation ───────────────────────────────────────────────
-
-struct RelayService {
-    queue:      Arc<SignalQueue>,
-    /// Broadcast channel – every accepted signal is sent here so that all
-    /// connected Pepperstone bots receive it immediately via gRPC streaming.
-    broadcast:  broadcast::Sender<TradingSignal>,
-    /// Optional UDP sender – blasts signals to London endpoints in parallel.
-    udp_sender: Option<Arc<UdpSender>>,
-}
-
-#[tonic::async_trait]
-impl SignalRelay for RelayService {
-    /// Called by the Binance bot to push a new signal.
-    async fn publish_signal(
-        &self,
-        request: Request<TradingSignal>,
-    ) -> Result<Response<SignalAck>, Status> {
-        let signal = request.into_inner();
-        let signal_id = signal.id.clone();
-
-        let accepted = self.queue.push(signal.clone());
-
-        if accepted {
-            // ── gRPC broadcast (reliable) ────────────────────────────────
-            let _ = self.broadcast.send(signal.clone());
-
-            // ── UDP blast (low-latency, fire-and-forget) ─────────────────
-            if let Some(ref sender) = self.udp_sender {
-                let sender = Arc::clone(sender);
-                tokio::spawn(async move {
-                    sender.send_signal(&signal).await;
-                });
-            }
-
-            info!(signal_id = %signal_id, "signal accepted");
-        } else {
-            warn!(signal_id = %signal_id, "signal rejected (duplicate)");
-        }
-
-        Ok(Response::new(SignalAck {
-            signal_id,
-            accepted,
-            reason: if accepted {
-                String::new()
-            } else {
-                "duplicate signal within cooldown window".into()
-            },
-        }))
-    }
-
-    type StreamSignalsStream = Pin<
-        Box<dyn tokio_stream::Stream<Item = Result<TradingSignal, Status>> + Send + 'static>,
-    >;
-
-    /// Called by the Pepperstone bot to receive a live stream of signals.
-    async fn stream_signals(
-        &self,
-        request: Request<SignalFilter>,
-    ) -> Result<Response<Self::StreamSignalsStream>, Status> {
-        let filter = request.into_inner();
-        info!(
-            symbols      = ?filter.symbols,
-            min_prio     = filter.min_priority,
-            min_strength = filter.min_strength,
-            "Pepperstone bot connected to StreamSignals"
-        );
-
-        let rx = self.broadcast.subscribe();
-        let stream = BroadcastStream::new(rx)
-            .filter_map(move |result| {
-                match result {
-                    Ok(signal) => {
-                        if !filter.symbols.is_empty()
-                            && !filter.symbols.contains(&signal.symbol)
-                        {
-                            return None;
-                        }
-                        if signal.priority < filter.min_priority {
-                            return None;
-                        }
-                        if signal.strength < filter.min_strength as i32 {
-                            return None;
-                        }
-                        Some(Ok(signal))
-                    }
-                    Err(_) => None, // lagged; skip
-                }
-            });
-
-        Ok(Response::new(Box::pin(stream)))
-    }
-}
-
-// ── main ──────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -132,9 +29,13 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = RelayConfig::from_env()?;
-    info!(listen = %cfg.listen_addr, udp_targets = %cfg.udp_targets, "Signal Relay starting");
+    info!(
+        listen      = %cfg.udp_listen_addr,
+        udp_targets = %cfg.udp_targets,
+        "Signal Relay starting"
+    );
 
-    // ── Build the optional UDP sender ─────────────────────────────────────────
+    // ── Build the optional UDP sender (outbound → London) ─────────────────────
     let udp_sender: Option<Arc<UdpSender>> = if cfg.udp_targets.is_empty() {
         info!("UDP output disabled (UDP_TARGETS not set)");
         None
@@ -144,14 +45,7 @@ async fn main() -> Result<()> {
         Some(Arc::new(sender))
     };
 
-    let queue     = Arc::new(SignalQueue::new(cfg.dedup_ttl_ms));
-    let (tx, _rx) = broadcast::channel::<TradingSignal>(1024);
-
-    let service = RelayService {
-        queue:      Arc::clone(&queue),
-        broadcast:  tx,
-        udp_sender,
-    };
+    let queue = Arc::new(SignalQueue::new(cfg.dedup_ttl_ms));
 
     // Background eviction task.
     let queue_evict    = Arc::clone(&queue);
@@ -165,11 +59,41 @@ async fn main() -> Result<()> {
         }
     });
 
-    let addr = cfg.listen_addr.parse()?;
-    Server::builder()
-        .add_service(SignalRelayServer::new(service))
-        .serve(addr)
-        .await?;
+    // ── UDP inbound listener (receive from Binance bot) ────────────────────────
+    let socket = UdpSocket::bind(&cfg.udp_listen_addr).await?;
+    info!(addr = %cfg.udp_listen_addr, "UDP inbound listener bound");
 
-    Ok(())
+    let mut buf = vec![0u8; 65_507];
+
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((len, peer)) => {
+                match decode_packet(&buf[..len]) {
+                    Some(signal) => {
+                        let accepted = queue.push(signal.clone());
+
+                        if accepted {
+                            info!(signal_id = %signal.id, %peer, "signal accepted");
+
+                            if let Some(ref sender) = udp_sender {
+                                let sender = Arc::clone(sender);
+                                tokio::spawn(async move {
+                                    sender.send_signal(&signal).await;
+                                });
+                            }
+                        } else {
+                            warn!(signal_id = %signal.id, %peer, "signal rejected (duplicate)");
+                        }
+                    }
+                    None => {
+                        warn!(%peer, bytes = len, "UDP datagram ignored (bad magic or parse error)");
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "UDP recv_from error; continuing");
+            }
+        }
+    }
 }
+

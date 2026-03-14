@@ -6,7 +6,7 @@ pub mod risk_manager;
 pub mod signal_validator;
 pub mod udp_receiver;
 
-/// Generated gRPC / protobuf types.
+/// Generated protobuf types.
 pub mod proto {
-    tonic::include_proto!("signals");
+    include!(concat!(env!("OUT_DIR"), "/signals.rs"));
 }

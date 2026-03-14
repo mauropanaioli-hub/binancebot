@@ -19,9 +19,9 @@ pub struct BinanceBotConfig {
     #[serde(default = "default_symbols")]
     pub symbols: String,
 
-    /// gRPC endpoint of the Signal Relay, e.g. "http://signal-relay:50051"
-    #[serde(default = "default_relay_url")]
-    pub relay_grpc_url: String,
+    /// UDP address of the Signal Relay, e.g. "127.0.0.1:5006"
+    #[serde(default = "default_relay_udp_addr")]
+    pub relay_udp_addr: String,
 
     /// Order-book depth levels to request from Binance (5, 10, or 20)
     #[serde(default = "default_depth_levels")]
@@ -36,12 +36,12 @@ pub struct BinanceBotConfig {
     pub momentum_threshold: f64,
 }
 
-fn default_ws_url()              -> String { "wss://stream.binance.com:9443".into() }
-fn default_symbols()             -> String { "BTCUSDT,ETHUSDT".into() }
-fn default_relay_url()           -> String { "http://127.0.0.1:50051".into() }
-fn default_depth_levels()        -> u8     { 20 }
-fn default_obi_threshold()       -> f64    { 0.3 }
-fn default_momentum_threshold()  -> f64    { 0.25 }
+fn default_ws_url()             -> String { "wss://stream.binance.com:9443".into() }
+fn default_symbols()            -> String { "BTCUSDT,ETHUSDT".into() }
+fn default_relay_udp_addr()     -> String { "127.0.0.1:5006".into() }
+fn default_depth_levels()       -> u8     { 20 }
+fn default_obi_threshold()      -> f64    { 0.3 }
+fn default_momentum_threshold() -> f64    { 0.25 }
 
 impl BinanceBotConfig {
     /// Load configuration from environment variables (with optional `.env` fallback).

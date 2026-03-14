@@ -1,9 +1,9 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The relay exposes a gRPC server AND connects as a client (streaming to
-    // the Pepperstone bot).  We therefore generate both server and client stubs.
+    // Compile the shared proto definitions into Rust code (message types only;
+    // no gRPC service stubs are generated since the relay uses UDP transport).
     tonic_build::configure()
-        .build_server(true)
-        .build_client(true)
+        .build_server(false)
+        .build_client(false)
         .compile_protos(&["../../proto/signals.proto"], &["../../proto"])?;
     Ok(())
 }

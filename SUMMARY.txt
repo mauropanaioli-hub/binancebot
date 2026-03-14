@@ -5,9 +5,8 @@ DESCRIZIONE GENERALE
 ---------------------
 Sistema di trading algoritmico a bassa latenza scritto in Rust.
 Genera segnali di trading a Tokyo (vicino ai server Binance) e li
-esegue a Londra (vicino all'infrastruttura CFD di Pepperstone).
-Utilizza due canali di trasmissione in parallelo: gRPC (affidabile)
-e UDP (bassa latenza).
+trasmette via UDP al bot di esecuzione a Londra (vicino all'infrastruttura
+CFD di Pepperstone). L'intero stack usa UDP come unico trasporto.
 
 ARCHITETTURA
 -------------
@@ -16,69 +15,68 @@ Tokyo (AWS EC2 ap-northeast-1)
         • Si connette a Binance via WebSocket (order book + trades)
         • Calcola OBI (Order Book Imbalance) e Momentum
         • Firma ogni segnale con ED25519
-        • Pubblica i segnali al relay via gRPC
+        • Invia i segnali al relay via UDP (RELAY_UDP_ADDR)
 
   └── crate: signal-relay
-        • Riceve i segnali da binance-bot
+        • Riceve i segnali da binance-bot via UDP (UDP_LISTEN_ADDR)
         • Deduplicazione (finestra di cooldown per simbolo)
         • Coda con priorità (STRONG > MODERATE > WEAK, poi FIFO)
-        • Trasmette i segnali ai client via:
-            - gRPC server-streaming (TLS 1.3, affidabile)
-            - UDP blast (SIG1 + protobuf, bassa latenza, best-effort)
+        • Trasmette i segnali a pepperstone-bot via UDP (UDP_TARGETS)
 
 Londra (AWS EC2 eu-west-2 o VPS Pepperstone)
   └── crate: pepperstone-bot
-        • Riceve i segnali via gRPC e/o UDP
-        • Entrambi i trasporti confluiscono nella stessa pipeline
+        • Riceve i segnali da signal-relay via UDP (UDP_LISTEN_ADDR)
+        • Filtraggio client-side (simbolo, priorità, forza)
         • Validazione (freschezza, OBI, firma ED25519)
         • Monitor di correlazione (Pearson rolling 50 barre)
         • Risk Manager (sizing, drawdown, posizioni aperte)
         • Stub esecuzione ordini (cTrader / MT5 da integrare)
 
+TRASPORTO UDP (unico canale)
+-----------------------------
+Formato datagramma: [4 byte magic "SIG1"][protobuf TradingSignal]
+Payload tipico: ~130-160 byte
+
+Catena completa:
+  binance-bot → UDP → signal-relay (stesso nodo Tokyo, loopback)
+  signal-relay → UDP → pepperstone-bot (Tokyo → Londra, ~200-250 ms RTT)
+
+Sicurezza UDP: UDP_ALLOWED_SENDER_IP filtra i datagrammi per IP sorgente.
+Per mutua autenticazione si può aggiungere DTLS.
+
+Vantaggi rispetto a TCP/gRPC:
+  - Nessun handshake TCP (SYN/SYN-ACK/ACK eliminati)
+  - Nessun overhead TLS sul percorso critico
+  - Nessuna attesa di ACK
+  - Nessun head-of-line blocking
+
 CRATE E FILE PRINCIPALI
 ------------------------
 crates/binance-bot/src/
   main.rs           – punto di ingresso, loop principale
-  config.rs         – configurazione via variabili d'ambiente
+  config.rs         – configurazione (RELAY_UDP_ADDR, SYMBOLS, ecc.)
   websocket.rs      – connessione WebSocket Binance
   signal_engine.rs  – calcolo OBI, Momentum, emissione segnali
   signing.rs        – firma ED25519 dei segnali
-  grpc_client.rs    – client gRPC verso il relay
+  udp_client.rs     – encoder SIG1 + invio UDP al relay
 
 crates/signal-relay/src/
-  main.rs           – server gRPC + avvio UDP sender
-  config.rs         – configurazione (incluso UDP_TARGETS)
+  main.rs           – listener UDP inbound + avvio UDP sender outbound
+  config.rs         – configurazione (UDP_LISTEN_ADDR, UDP_TARGETS, ecc.)
   dedup.rs          – cache deduplicazione
   priority.rs       – coda a priorità
   queue.rs          – coda combinata
   udp_sender.rs     – encode/decode pacchetti UDP, invio ai target
 
 crates/pepperstone-bot/src/
-  main.rs           – receiver gRPC + UDP, pipeline unificata
-  config.rs         – configurazione (incluso UDP_LISTEN_ADDR)
+  main.rs           – receiver UDP, filtraggio, pipeline unificata
+  config.rs         – configurazione (UDP_LISTEN_ADDR, SYMBOLS, ecc.)
   signal_validator.rs      – validazione segnali in ingresso
   correlation_monitor.rs   – monitor correlazione tra simboli
   risk_manager.rs          – gestione del rischio
   udp_receiver.rs          – ricezione e decode pacchetti UDP
 
-proto/signals.proto – schema protobuf condiviso (TradingSignal, SignalRelay)
-
-TRASPORTO UDP (nuovo)
-----------------------
-Formato datagramma: [4 byte magic "SIG1"][protobuf TradingSignal]
-Payload tipico: ~130-160 byte
-
-Il relay invia ogni segnale accettato DUE VOLTE:
-  1. Via gRPC (TCP/TLS 1.3) – garantito, cifrato
-  2. Via UDP a tutti i target configurati – nessun handshake, più veloce
-
-Il bot di Londra ha due task concorrenti che leggono da entrambi i
-trasporti e inseriscono i segnali nello stesso canale mpsc interno.
-Il datagramma UDP arriva tipicamente per primo; la copia gRPC viene
-poi scartata dal risk manager come tentativo di posizione duplicata.
-
-Sicurezza UDP: UDP_ALLOWED_SENDER_IP filtra i datagrammi per IP
-sorgente. Per mutua autenticazione si può aggiungere DTLS.
+proto/signals.proto – schema protobuf condiviso (TradingSignal)
 
 FORMULA DEI SEGNALI
 --------------------
@@ -95,22 +93,51 @@ Forza del segnale:
 
 CONFIGURAZIONE RAPIDA
 ----------------------
-# Tokyo – relay
-UDP_TARGETS=10.0.1.5:5005 ./signal-relay
+# Tokyo – binance-bot
+RELAY_UDP_ADDR=127.0.0.1:5006 ./binance-bot
 
-# Londra – bot
+# Tokyo – relay (riceve da binance-bot, manda a Londra)
+UDP_LISTEN_ADDR=0.0.0.0:5006
+UDP_TARGETS=10.0.1.5:5005
+./signal-relay
+
+# Londra – bot (riceve dal relay)
 UDP_LISTEN_ADDR=0.0.0.0:5005
 UDP_ALLOWED_SENDER_IP=<ip-tokyo>
 ./pepperstone-bot
 
-UDP è opt-in: se le variabili non sono impostate, solo gRPC è attivo.
+VARIABILI D'AMBIENTE PRINCIPALI
+---------------------------------
+binance-bot:
+  BINANCE_API_KEY          – chiave API Binance
+  BINANCE_ED25519_SEED     – seed Base64 per firma ED25519
+  RELAY_UDP_ADDR           – indirizzo UDP del relay (default: 127.0.0.1:5006)
+  SYMBOLS                  – simboli da monitorare (default: BTCUSDT,ETHUSDT)
+  OBI_THRESHOLD            – soglia OBI minima (default: 0.3)
+  MOMENTUM_THRESHOLD       – soglia Momentum minima (default: 0.25)
+
+signal-relay:
+  UDP_LISTEN_ADDR          – porta UDP inbound da binance-bot (default: 0.0.0.0:5006)
+  UDP_TARGETS              – target UDP outbound verso pepperstone-bot
+  DEDUP_TTL_MS             – finestra deduplicazione ms (default: 500)
+
+pepperstone-bot:
+  UDP_LISTEN_ADDR          – porta UDP inbound dal relay (default: 0.0.0.0:5005)
+  UDP_ALLOWED_SENDER_IP    – allowlist IP sorgente (opzionale)
+  SYMBOLS                  – simboli da tradare (default: BTCUSDT,ETHUSDT)
+  MIN_PRIORITY             – priorità minima (default: 50)
+  MIN_STRENGTH             – forza minima (default: 2=MODERATE)
+  MAX_POSITION_USD         – dimensione massima posizione (default: 10000)
+  MAX_DAILY_DRAWDOWN_USD   – limite perdita giornaliera (default: 500)
+  MAX_OPEN_POSITIONS       – massimo posizioni aperte (default: 5)
+  CORRELATION_THRESHOLD    – soglia correlazione (default: 0.8)
 
 BUILD E TEST
 ------------
 # Build
 cargo build --release
 
-# Test (47 test unitari)
+# Test (50 test unitari)
 cargo test
 
 COSTI INFRASTRUTTURA STIMATI
@@ -118,4 +145,3 @@ COSTI INFRASTRUTTURA STIMATI
 AWS EC2 m8a.xlarge Tokyo  ~$137/mese
 AWS EC2 t3.medium Londra  ~$36/mese
 Trasferimento dati          ~$0.01/mese a volumi tipici
-gRPC (tonic): open-source, licenza MIT/Apache 2.0, costo zero

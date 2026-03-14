@@ -2,7 +2,7 @@
 name    = "binance-bot"
 version = "0.1.0"
 edition = "2021"
-description = "Binance WebSocket bot – Signal Engine (OBI/Momentum) + ED25519 signing + gRPC publisher"
+description = "Binance WebSocket bot – Signal Engine (OBI/Momentum) + ED25519 signing + UDP publisher"
 
 [[bin]]
 name = "binance-bot"
@@ -14,7 +14,6 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio              = { workspace = true }
-tonic              = { workspace = true }
 prost              = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }

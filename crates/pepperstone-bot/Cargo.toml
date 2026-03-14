@@ -2,7 +2,7 @@
 name    = "pepperstone-bot"
 version = "0.1.0"
 edition = "2021"
-description = "Pepperstone Execution Bot – validates signals, monitors correlations, manages risk, and executes CFD trades via cTrader/MT5"
+description = "Pepperstone Execution Bot – validates signals received over UDP, monitors correlations, manages risk, and executes CFD trades via cTrader/MT5"
 
 [[bin]]
 name = "pepperstone-bot"
@@ -14,7 +14,6 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio              = { workspace = true }
-tonic              = { workspace = true }
 prost              = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }
@@ -27,7 +26,6 @@ chrono             = { workspace = true }
 dashmap            = { workspace = true }
 config             = { workspace = true }
 dotenvy            = { workspace = true }
-tokio-stream       = { version = "0.1", features = ["sync"] }
 
 [build-dependencies]
 tonic-build = "0.12"

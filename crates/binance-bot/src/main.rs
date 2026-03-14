@@ -4,7 +4,7 @@
 //! 1. Loading configuration from the environment.
 //! 2. Spawning per-symbol `SignalEngine` tasks.
 //! 3. Starting the Binance WebSocket stream listener.
-//! 4. Starting the gRPC publisher task.
+//! 4. Starting the UDP publisher task (sends signals to the Signal Relay).
 
 use std::collections::HashMap;
 
@@ -14,7 +14,7 @@ use tracing::info;
 
 use binance_bot::{
     config::BinanceBotConfig,
-    grpc_client::run_publisher,
+    udp_client::run_udp_publisher,
     proto::TradingSignal,
     signal_engine::SignalEngine,
     signing::Ed25519Signer,
@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = BinanceBotConfig::from_env()?;
-    info!(symbols = %cfg.symbols, relay = %cfg.relay_grpc_url, "Binance Bot starting");
+    info!(symbols = %cfg.symbols, relay = %cfg.relay_udp_addr, "Binance Bot starting");
 
     let symbols = cfg.symbol_list();
     let signer  = Ed25519Signer::from_base64_seed(&cfg.binance_ed25519_seed)?;
@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
 
     // Channel: WebSocket handler → main loop (raw Binance events)
     let (ws_tx, mut ws_rx) = mpsc::channel::<BinanceEvent>(4096);
-    // Channel: main loop → gRPC publisher (signed TradingSignals)
+    // Channel: main loop → UDP publisher (signed TradingSignals)
     let (sig_tx, sig_rx) = mpsc::channel::<TradingSignal>(1024);
 
     // Build one SignalEngine per symbol.
@@ -68,10 +68,10 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn the gRPC publisher.
+    // Spawn the UDP publisher.
     tokio::spawn(async move {
-        if let Err(e) = run_publisher(cfg.relay_grpc_url.clone(), sig_rx).await {
-            tracing::error!(error = %e, "gRPC publisher exited with error");
+        if let Err(e) = run_udp_publisher(cfg.relay_udp_addr.clone(), sig_rx).await {
+            tracing::error!(error = %e, "UDP publisher exited with error");
         }
     });
 
